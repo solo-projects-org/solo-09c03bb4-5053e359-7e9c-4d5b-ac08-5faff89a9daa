@@ -9,7 +9,9 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+# 拷贝应用代码（含 app/repair.py 修复入口，可在容器内执行 python -m app.repair）
 COPY app ./app
+COPY examples ./examples
 
 RUN mkdir -p /data
 VOLUME ["/data"]

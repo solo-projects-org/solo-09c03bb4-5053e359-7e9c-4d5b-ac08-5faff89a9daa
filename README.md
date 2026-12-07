@@ -36,13 +36,34 @@
   unix 小时序号（整点时间戳 // 3600）存储；
 - 读数按 `(station_id, hour)` 唯一，补报为插入、重复报送为更正，每次变更
   都写 `reading_history` 留痕；
+- 每个写事务以 `BEGIN IMMEDIATE` 立即取得写锁，并发报送同一 `(站, 小时)`
+  时在锁上排队：**先入账为新增、后入账为更正**，回执逐条动作与写入前原值、
+  批次台账的新增/更正数全部以同一事务内的实际 upsert 结果为准，不再做
+  “先预判后写入”；同值重报记 `unchanged`，照常留历史但新增/更正均不计数。
+  回执与批次表的 `accepted` 统一为实际写入变化数（`inserted + corrected`，
+  同值重报不计入），每条报送（含同值重报）仍在 `items` 中逐条返回；
 - **无效报送整批退回**：批内重复 `(站, 小时)`、负雨量、非整点、重判夹带别站
-  数据等，均在单事务内回滚，不写任何数据；
+  数据等，均在单事务内回滚，不写任何数据（含批次行）；
 - **任一端点改成零（或缺报）即无法复判**：重判返回 `409`，不产生判定记录；
   若通过批量报送把端点更正为零，报送成功但响应带 `anchor_zero_warnings`；
-- 重判支持两种方式：`persist=true` 先入库再以库内最新读数重判并留痕；
+- 重判支持两种方式：`persist=true` 先入库再以库内最新读数重判并留痕，其入库
+  路径与 `/readings/batch` 完全一致（实际写入计数、同样留历史）；
   `persist=false` 只用提交数据试判，不改库、不留判定记录；
 - 判定确定（same/split）后单据自动关闭，历次判定可按单查询。
+
+### 旧库批次统计修复（`app/repair.py`）
+
+旧版本在并发或预判偏差下可能把 `batches` 表的新增/更正数记错，但读数与
+`reading_history` 始终正确。修复工具按历史留痕重算每批应有统计
+（`previous_rain_mm` 为空=新增；非空且新旧值不同=更正；新旧值相同=同值重报，
+不计数），**只更新 `batches`，不碰读数、历史、复盘单与判定记录**；每个有差异
+的批次一条独立事务、仅在有偏差时写库，因此中断后可直接重跑、天然幂等。
+
+```bash
+python -m app.repair --dry-run        # 只核对、打印差异，不写库
+python -m app.repair                  # 正式修复
+python -m app.repair --db /x/y.db     # 指定库文件（默认取 RAIN_DB_PATH）
+```
 
 ### 端点一览
 
@@ -59,7 +80,8 @@
 
 交互式文档：服务启动后访问 `/docs`。完整可试请求见
 [`examples/api-requests.md`](examples/api-requests.md)，
-可执行脚本见 [`examples/demo_requests.py`](examples/demo_requests.py)。
+可执行脚本见 [`examples/demo_requests.py`](examples/demo_requests.py)，
+并发报送演示见 [`examples/concurrent_requests.py`](examples/concurrent_requests.py)。
 
 ## 用 Docker Compose 启动
 
@@ -67,6 +89,10 @@
 docker compose up --build -d
 curl -s http://127.0.0.1:8000/health
 python examples/demo_requests.py          # 本机直跑（仅用标准库）
+python examples/concurrent_requests.py    # 并发报送同一小时的对账演示
+# 旧库修复（容器内执行，先 --dry-run 核对）
+docker compose exec rain-review python -m app.repair --dry-run
+docker compose exec rain-review python -m app.repair
 ```
 
 SQLite 数据文件位于容器内 `/data/rain.db`，通过命名卷 `rain-data` 持久化，
@@ -78,7 +104,8 @@ SQLite 数据文件位于容器内 `/data/rain.db`，通过命名卷 `rain-data`
 pip install -r requirements.txt
 pip install -r requirements-dev.txt
 RAIN_DB_PATH=/tmp/rain.db uvicorn app.main:app --reload
-pytest            # 39 项测试，含判定规则穷举证明与 10 万小时断档压力测试
+pytest            # 44 项测试：判定穷举、10 万小时断档、API 端到端、
+                  # 真实 HTTP 并发报送对账、持久化重判台账、旧库修复与幂等
 ```
 
 ## 目录结构
@@ -89,16 +116,21 @@ app/
   judge.py       # 同场/分场/补查清单核心判定
   times.py       # UTC 整点 <-> 小时序号
   models.py      # Pydantic 模型
-  db.py          # SQLite 表结构、事务、历史留痕
+  db.py          # SQLite 表结构、写锁事务、按实际 upsert 计数与历史留痕
+  repair.py      # 旧库批次统计修复（只改 batches，可中断重跑，含 CLI）
   main.py        # FastAPI 路由
-tests/           # 逻辑穷举测试、API 端到端测试、长断档压力测试
-examples/        # curl 清单与可执行 demo 脚本
+tests/           # 逻辑穷举、API 端到端、长断档压力、并发与修复测试
+examples/        # curl 清单、可执行 demo 与并发报送脚本
 ```
 
 ## 未完成/约束说明
 
-- 本环境未安装 Docker，Compose 文件已按标准语法编写但未在本机实际构建，
-  仅以 uvicorn 直接启动完成了全量接口冒烟；
+- 本环境未安装 Docker 守护进程，Compose 文件沿用标准语法、未在本机实际构建；
+  已用本机 uvicorn 完整跑通接口冒烟、并发对账与修复 CLI，容器内命令与
+  `docker compose exec` 用法按相同入口给出；
 - 未做鉴权/多租户与分页，定位为内网作业服务；
 - “连续 6 小时零雨”阈值集中在 `app/judge.py` 的 `ZERO_RUN_HOURS`，
-  目前未做成按单可配置项。
+  目前未做成按单可配置项；
+- 写事务通过 `BEGIN IMMEDIATE` 串行化，高并发写同一热点小时会在 SQLite
+  写锁上排队（连接超时 30s），对内网批量报送场景足够；如未来写吞吐上升，
+  可再考虑 WAL 调优或更换数据库。

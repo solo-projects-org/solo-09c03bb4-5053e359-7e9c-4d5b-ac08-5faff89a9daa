@@ -77,7 +77,9 @@ def test_batch_same_value_resubmit_is_unchanged(client):
     r = client.post("/readings/batch", json={"readings": [reading("S1", 0, 1.0)]})
     assert r.status_code == 201
     body = r.json()
+    # 同值重报不产生写入变化：新增/更正/accepted 均为 0，但条目仍逐条返回
     assert body["inserted"] == 0 and body["corrected"] == 0
+    assert body["accepted"] == 0
     assert body["items"][0]["action"] == "unchanged"
     # 历史仍留痕（两条），读数不变
     hist = client.get("/readings/history",

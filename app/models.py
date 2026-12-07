@@ -22,13 +22,13 @@ class BatchItemResult(BaseModel):
     station_id: str
     hour: str
     rain_mm: float
-    action: str  # inserted | corrected
-    previous_rain_mm: Optional[float] = None
+    action: str  # inserted | corrected | unchanged
+    previous_rain_mm: Optional[float] = None  # inserted 时为 None；其余为写入前原值
 
 
 class BatchResponse(BaseModel):
     batch_id: int
-    accepted: int
+    accepted: int  # 实际产生写入变化的条数 = inserted + corrected（同值重报不计）
     corrected: int
     inserted: int
     anchor_zero_warnings: List[str] = Field(default_factory=list)

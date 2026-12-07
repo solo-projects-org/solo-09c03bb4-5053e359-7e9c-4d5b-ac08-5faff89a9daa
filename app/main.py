@@ -97,36 +97,31 @@ def health() -> dict:
 
 @app.post("/readings/batch", response_model=BatchResponse, status_code=201)
 def submit_batch(batch: BatchSubmit) -> BatchResponse:
-    """成批补报/更正。无效报送（含批内重复键）整批退回，不写任何数据。"""
+    """成批补报/更正。无效报送（含批内重复键）整批退回，不写任何数据。
+
+    批次行先以零统计登记，逐条 upsert 后按**实际写入结果**回填
+    inserted/corrected，再在同事务内提交；并发报送同一 (站, 小时) 时，
+    后到批次在写锁上排队，看到的是已提交的最新读数，动作与原值都取自
+    实际 upsert，回执与批次台账不会再出现预判偏差。
+    """
     parsed = _parse_batch(batch)
     anchor_warnings: List[str] = []
     try:
         with db.connect() as conn:
-            # 先探测哪些会变成更正、是否涉及复盘单端点被改成零，供整批成功后提示
-            preview: List[Tuple[str, int, float, str, Optional[float]]] = []
-            for station_id, hour, rain_mm in parsed:
-                row = conn.execute(
-                    "SELECT rain_mm FROM readings WHERE station_id=? AND hour=?",
-                    (station_id, hour),
-                ).fetchone()
-                previous = None if row is None else float(row["rain_mm"])
-                # 同值重复报送记为 unchanged，不计入插入/更正
-                action = "inserted" if row is None else (
-                    "corrected" if previous != rain_mm else "unchanged")
-                preview.append((station_id, hour, rain_mm, action, previous))
-            inserted = sum(1 for *_, action, _ in preview if action == "inserted")
-            corrected = sum(1 for *_, action, _ in preview if action == "corrected")
-
-            batch_id = db.create_batch(conn, batch.source, len(parsed),
-                                       inserted, corrected)
+            batch_id = db.create_batch(conn, batch.source)
+            inserted = corrected = 0
             results: List[BatchItemResult] = []
-            for station_id, hour, rain_mm, action, previous in preview:
-                actual = db.upsert_reading(conn, station_id, hour, rain_mm, batch_id)
-                if actual == "inserted":
+            for station_id, hour, rain_mm in parsed:
+                action, previous = db.upsert_reading(
+                    conn, station_id, hour, rain_mm, batch_id)
+                if action == "inserted":
+                    inserted += 1
                     results.append(BatchItemResult(
                         station_id=station_id, hour=times.hour_to_iso(hour),
-                        rain_mm=rain_mm, action="inserted"))
-                elif actual == "corrected":
+                        rain_mm=rain_mm, action="inserted",
+                        previous_rain_mm=None))
+                elif action == "corrected":
+                    corrected += 1
                     results.append(BatchItemResult(
                         station_id=station_id, hour=times.hour_to_iso(hour),
                         rain_mm=rain_mm, action="corrected",
@@ -143,13 +138,16 @@ def submit_batch(batch: BatchSubmit) -> BatchResponse:
                                 f"{times.hour_to_iso(hour)} 被更正为零雨，"
                                 f"该单无法复判（可重开新单）"
                             )
-                else:  # unchanged：值相同的重复报送
+                else:  # unchanged：值相同的重复报送，新增/更正均不计数
                     results.append(BatchItemResult(
                         station_id=station_id, hour=times.hour_to_iso(hour),
                         rain_mm=rain_mm, action="unchanged",
                         previous_rain_mm=previous))
+            # 统计以实际写入变化为准，与回执逐条动作完全一致
+            db.finalize_batch(conn, batch_id, len(parsed), inserted, corrected)
+            accepted = inserted + corrected
         return BatchResponse(
-            batch_id=batch_id, accepted=len(parsed), corrected=corrected,
+            batch_id=batch_id, accepted=accepted, corrected=corrected,
             inserted=inserted, anchor_zero_warnings=anchor_warnings, items=results)
     except HTTPException:
         raise
@@ -226,8 +224,8 @@ def open_case(payload: CaseCreate) -> CaseResponse:
         except (KeyError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=str(exc))
 
-        # 用一个系统批次承载开单动作，保证外键完整
-        sys_batch_id = db.create_batch(conn, "case-open", 0, 0, 0)
+        # 用一个系统批次承载开单动作，保证外键完整（无读数写入，统计为 0）
+        sys_batch_id = db.create_batch(conn, "case-open")
         case_id = db.create_case(conn, payload.station_id, h1, h2, sys_batch_id)
         db.save_judgment(
             conn, case_id, sys_batch_id, asm.verdict, asm.reason,
@@ -295,20 +293,19 @@ def rejudge_case(case_id: int, payload: RejudgeSubmit) -> RejudgeResponse:
 
         if payload.persist:
             try:
+                # 与 /readings/batch 同一条入库路径：批次先零统计登记，
+                # 按实际 upsert 结果计数并回填，杜绝预判与实际写入不一致
+                persisted_batch_id = db.create_batch(conn, payload.source)
                 inserted = corrected = 0
                 for s, hour, rain_mm in parsed:
-                    row = conn.execute(
-                        "SELECT rain_mm FROM readings WHERE station_id=? AND hour=?",
-                        (s, hour),
-                    ).fetchone()
-                    if row is None:
+                    action, _previous = db.upsert_reading(
+                        conn, s, hour, rain_mm, persisted_batch_id)
+                    if action == "inserted":
                         inserted += 1
-                    elif float(row["rain_mm"]) != rain_mm:
+                    elif action == "corrected":
                         corrected += 1
-                persisted_batch_id = db.create_batch(
-                    conn, payload.source, len(parsed), inserted, corrected)
-                for s, hour, rain_mm in parsed:
-                    db.upsert_reading(conn, s, hour, rain_mm, persisted_batch_id)
+                db.finalize_batch(
+                    conn, persisted_batch_id, len(parsed), inserted, corrected)
             except Exception as exc:
                 raise HTTPException(status_code=400,
                                     detail=f"报送无效，整批退回：{exc}")

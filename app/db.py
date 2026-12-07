@@ -87,11 +87,19 @@ def init_db(path: Optional[str] = None) -> None:
 
 @contextmanager
 def connect(path: Optional[str] = None):
+    """打开一个带显式写事务的连接。
+
+    采用 autocommit 模式 + ``BEGIN IMMEDIATE``：进入上下文即取得写锁，
+    同一 (站, 小时) 的并发报送在锁上排队，后到者看到的是先到者已提交的
+    最新读数，从而“预判动作”和“实际写入”不可能出现偏差。纯读路径同样
+    走该事务（只读不写，提交为空操作），保证整个事务内读到的是同一快照。
+    """
     target = path or DB_PATH
-    conn = sqlite3.connect(target)
+    conn = sqlite3.connect(target, timeout=30, isolation_level=None)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
     try:
+        conn.execute("BEGIN IMMEDIATE")
         yield conn
         conn.commit()
     except Exception:
@@ -101,19 +109,41 @@ def connect(path: Optional[str] = None):
         conn.close()
 
 
-def create_batch(conn: sqlite3.Connection, source: str, item_count: int,
-                 inserted: int, corrected: int) -> int:
+def create_batch(conn: sqlite3.Connection, source: str) -> int:
+    """先登记一个批次，统计列置 0；实际写入完成后用 finalize_batch 回填。
+
+    统计必须以实际 upsert 结果为准（并发下“先看后写”会失效），因此
+    不在插入批次行时猜测 inserted/corrected。
+    """
     cur = conn.execute(
         "INSERT INTO batches(source, item_count, accepted, corrected, inserted, created_at)"
-        " VALUES (?, ?, ?, ?, ?, ?)",
-        (source, item_count, inserted + corrected, corrected, inserted, _now_iso()),
+        " VALUES (?, 0, 0, 0, 0, ?)",
+        (source, _now_iso()),
     )
     return int(cur.lastrowid)
 
 
+def finalize_batch(conn: sqlite3.Connection, batch_id: int, item_count: int,
+                   inserted: int, corrected: int) -> None:
+    """按实际写入变化回填批次统计。accepted = 新增 + 更正（同值重报不计）。"""
+    conn.execute(
+        "UPDATE batches SET item_count=?, accepted=?, corrected=?, inserted=?"
+        " WHERE id=?",
+        (item_count, inserted + corrected, corrected, inserted, batch_id),
+    )
+
+
 def upsert_reading(conn: sqlite3.Connection, station_id: str, hour: int,
-                   rain_mm: float, batch_id: int) -> str:
-    """插入或更正一条读数，写入历史。返回 inserted / corrected。"""
+                   rain_mm: float, batch_id: int) -> Tuple[str, Optional[float]]:
+    """插入或更正一条读数，写入历史。
+
+    返回 ``(action, previous)``：
+    - ``("inserted", None)``：原无读数，本次新插入；
+    - ``("corrected", 原值)``：原值与新值不同，读数被更正；
+    - ``("unchanged", 原值)``：同值重复报送，读数不变但仍留历史。
+    动作与原值均在同一写事务内读取并判定，调用方直接据此汇总，
+    不再另行“预判”，避免并发下预判与实际写入不一致。
+    """
     row = conn.execute(
         "SELECT rain_mm FROM readings WHERE station_id=? AND hour=?",
         (station_id, hour),
@@ -129,7 +159,7 @@ def upsert_reading(conn: sqlite3.Connection, station_id: str, hour: int,
             " batch_id, changed_at) VALUES (?, ?, ?, NULL, ?, ?)",
             (station_id, hour, rain_mm, batch_id, _now_iso()),
         )
-        return "inserted"
+        return "inserted", None
     previous = float(row["rain_mm"])
     if previous == rain_mm:
         # 同值重复报送：不算插入也不算更正，保留原值，仅记历史
@@ -138,7 +168,7 @@ def upsert_reading(conn: sqlite3.Connection, station_id: str, hour: int,
             " batch_id, changed_at) VALUES (?, ?, ?, ?, ?, ?)",
             (station_id, hour, rain_mm, previous, batch_id, _now_iso()),
         )
-        return "unchanged"
+        return "unchanged", previous
     conn.execute(
         "UPDATE readings SET rain_mm=?, batch_id=?, updated_at=?"
         " WHERE station_id=? AND hour=?",
@@ -149,7 +179,7 @@ def upsert_reading(conn: sqlite3.Connection, station_id: str, hour: int,
         " batch_id, changed_at) VALUES (?, ?, ?, ?, ?, ?)",
         (station_id, hour, rain_mm, previous, batch_id, _now_iso()),
     )
-    return "corrected"
+    return "corrected", previous
 
 
 def get_readings(conn: sqlite3.Connection, station_id: str,
